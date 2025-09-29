@@ -1,0 +1,221 @@
+/*  KIMM GMCS uplink simulator (Auto-cycle 5s) — ICD perfect match
+ *  - 57600 8N1, every 100ms send long frame (63B, payload_len=61)
+ *  - Auto mode cycle: 1 -> 2 -> 5 -> 6 every 5 seconds (default ON)
+ *  - Big-endian fields, checksum = sum(pkt[2..60]) & 0xFFFF -> [61],[62]
+ *
+ *  Serial Monitor commands (newline terminated):
+ *    dbg_on/dbg_off         : text logs on/off (default OFF)
+ *    tx_on/tx_off           : per-frame TX hex/cks logs on/off (default OFF)
+ *    mc_on/mc_off           : enable/disable auto 5s cycle
+ *    m1/m2/m5/m6            : set fixed mode
+ *    s=<deg>                : steer [-90..90]   (op=1)
+ *    b=<pct>                : brake [0..100]    (op=1)
+ *    a=<pct>                : accel [0..100]    (op=1)
+ *    v=<kph>                : speed for op2 (kph; Node default unit = kph)
+ *    h=<deg>                : heading for op2/5/6 [0..360)
+ *    alt=<m>                : altitude for op2/5 (0..1000 mapped)
+ *    lat=<deg>, lon=<deg>   : waypoint (op2)
+ *    id=<msgid>             : message_id (default 101)
+ */
+
+#include <Arduino.h>
+
+static const uint32_t BAUD = 57600;
+static const uint16_t SEND_PERIOD_MS = 100;
+
+// IDs (GMCS→Node)
+uint8_t SOURCE_ID = 0x02;   // GMCS
+uint8_t DEST_ID   = 0x01;   // Node
+uint8_t MSG_ID    = 101;    // message_id
+
+// state
+uint8_t  op_mode = 1;       // 1,2,5,6
+uint8_t  seq     = 0;
+
+// auto-cycle
+bool     cycle_modes = true;          // ON by default
+uint32_t CYCLE_PERIOD_MS = 5000;      // 5s
+uint32_t last_cycle_ms   = 0;
+
+// op1 (stick)
+float steer_deg = 0.0f;     // [-90..90]
+float brake_pct = 0.0f;     // [0..100]
+float accel_pct = 50.0f;    // [0..100]
+
+// op2 (waypoint)
+float  wp_alt_m      = 50.0f;            // m
+float  wp_speed_kph  = 18.0f;            // kph (Node default: kph)
+float  wp_head_deg   = 90.0f;            // 0..360
+double wp_lat_deg    = 37.401234;        // deg
+double wp_lon_deg    = 127.108765;       // deg
+
+// op5/6 headings & climb rate
+float tko_head_deg   = 90.0f;            // op5
+float lnd_head_deg   = 270.0f;           // op6
+float tko_climb_mps  = 0.0f;             // op5 climb rate → 0 m/s
+float lnd_climb_mps  = 0.0f;             // op6 climb rate → 0 m/s
+
+// debug switches (default: quiet)
+bool debug_text = false;   // human-readable prints on the same UART
+bool debug_tx   = false;   // per-frame hex dump & checksum/tail print
+
+// ───── Utils ─────
+static inline uint16_t clamp_u16(float t){ if(t<0)t=0; if(t>1)t=1; return (uint16_t)lroundf(t*65535.0f); }
+static inline uint16_t steer_to_u16(float deg){  return clamp_u16((deg + 90.0f) / 180.0f); }  // [-90..90] → [0..1]
+static inline uint16_t pct_to_u16(float pct){    return clamp_u16(pct / 100.0f); }            // [0..100] → [0..1]
+static inline uint16_t alt_to_u16(float m){      return clamp_u16(m / 1000.0f); }             // [0..1000] → [0..1]
+static inline uint16_t speedkph_to_u16(float k){ return clamp_u16(k / 3600.0f); }             // 0xFFFF=3600 kph
+static inline uint16_t heading_to_u16(float deg0_360){
+  float d = fmodf(deg0_360, 360.0f); if(d < 0) d += 360.0f;
+  return (uint16_t)lroundf((d / 360.0f) * 65535.0f);
+}
+// [-100..+100] m/s → 0..65535 (Node: u16*200/65535 - 100)
+static inline uint16_t climb_to_u16(float mps){
+  float t = (mps + 100.0f) / 200.0f;   // 0 → 0.5
+  return clamp_u16(t);
+}
+static inline void put_u16_be(uint8_t* p, uint16_t v){ p[0]=(uint8_t)(v>>8); p[1]=(uint8_t)(v&0xFF); }
+static inline void put_i32_be(uint8_t* p, int32_t v){
+  p[0]=(uint8_t)((v>>24)&0xFF); p[1]=(uint8_t)((v>>16)&0xFF);
+  p[2]=(uint8_t)((v>>8)&0xFF);  p[3]=(uint8_t)(v&0xFF);
+}
+static inline int32_t deg_to_i32_1e7(double deg){
+  double d = round(deg * 1e7);
+  if (d >  2147483647.0) d =  2147483647.0;
+  if (d < -2147483648.0) d = -2147483648.0;
+  return (int32_t)d;
+}
+
+// ───── Packet Builder ─────
+uint16_t build_packet_long(uint8_t* pkt) {
+  memset(pkt, 0, 63);
+  pkt[0]=0xAA; pkt[1]=0x55; pkt[2]=61;         // header + payload_len
+  pkt[3]=seq++;                                 // sequence
+  pkt[4]=SOURCE_ID; pkt[5]=0x00;                // reserved(0)
+  pkt[6]=DEST_ID;   pkt[7]=0x00; pkt[8]=0x00;   // reserved(0)
+  pkt[9]=MSG_ID;    pkt[10]=op_mode;            // message_id, op
+
+  if (op_mode == 1) {
+    put_u16_be(&pkt[11], steer_to_u16(steer_deg));
+    put_u16_be(&pkt[13], pct_to_u16(brake_pct));
+    put_u16_be(&pkt[15], pct_to_u16(accel_pct));
+  } else if (op_mode == 2) {
+    put_u16_be(&pkt[11], alt_to_u16(wp_alt_m));
+    put_u16_be(&pkt[13], speedkph_to_u16(wp_speed_kph));
+    put_u16_be(&pkt[15], heading_to_u16(wp_head_deg));
+  } else if (op_mode == 5) {
+    // take-off: altitude, CLIMBRATE(13–14), heading
+    put_u16_be(&pkt[11], alt_to_u16(wp_alt_m));
+    put_u16_be(&pkt[13], climb_to_u16(tko_climb_mps));      // 0 m/s → 0x8000
+    put_u16_be(&pkt[15], heading_to_u16(tko_head_deg));
+  } else if (op_mode == 6) {
+    // landing: site(11), CLIMBRATE(13–14), heading
+    pkt[11] = 1;                                            // site dummy
+    put_u16_be(&pkt[13], climb_to_u16(lnd_climb_mps));      // 0 m/s → 0x8000
+    put_u16_be(&pkt[15], heading_to_u16(lnd_head_deg));
+  }
+
+  // waypoint lat/lon (op2 주로 사용, 다른 모드여도 채워도 무방)
+  put_i32_be(&pkt[21], deg_to_i32_1e7(wp_lat_deg));
+  put_i32_be(&pkt[25], deg_to_i32_1e7(wp_lon_deg));
+
+  // LP/switch (optional)
+  pkt[29] = 0b10101010; pkt[30] = 3; pkt[31] = (uint8_t)(-2);
+
+  // checksum: sum(2..60) -> [61],[62]
+  uint32_t s=0; for (int i=2;i<=60;++i) s += pkt[i];
+  uint16_t cks = (uint16_t)(s & 0xFFFF);
+  put_u16_be(&pkt[61], cks);
+  return cks;
+}
+
+// ───── Command Parser ─────
+String line;
+void say(const __FlashStringHelper* s){ if(debug_text){ Serial.println(s); } }
+void sayKV(const __FlashStringHelper* k, float v){ if(debug_text){ Serial.print(k); Serial.println(v); } }
+void sayKVi(const __FlashStringHelper* k, int v){ if(debug_text){ Serial.print(k); Serial.println(v); } }
+
+void handleCommand(const String& cmd){
+  if (cmd=="dbg_on"){  debug_text=true;  Serial.println(F("[DBG] text=ON")); return; }
+  if (cmd=="dbg_off"){ debug_text=false; Serial.println(F("[DBG] text=OFF")); return; }
+  if (cmd=="tx_on"){   debug_tx=true;    Serial.println(F("[DBG] txlog=ON")); return; }
+  if (cmd=="tx_off"){  debug_tx=false;   Serial.println(F("[DBG] txlog=OFF")); return; }
+
+  if (cmd=="mc_on"){  cycle_modes=true;  say(F("[CFG] cycle=ON"));  return; }
+  if (cmd=="mc_off"){ cycle_modes=false; say(F("[CFG] cycle=OFF")); return; }
+  if (cmd=="m1"){ op_mode=1; say(F("[CFG] mode=1")); return; }
+  if (cmd=="m2"){ op_mode=2; say(F("[CFG] mode=2")); return; }
+  if (cmd=="m5"){ op_mode=5; say(F("[CFG] mode=5")); return; }
+  if (cmd=="m6"){ op_mode=6; say(F("[CFG] mode=6")); return; }
+
+  if (cmd.startsWith("s=")){  steer_deg   = cmd.substring(2).toFloat(); sayKV(F("[CFG] steer="), steer_deg); return; }
+  if (cmd.startsWith("b=")){  brake_pct   = cmd.substring(2).toFloat(); sayKV(F("[CFG] brake="), brake_pct); return; }
+  if (cmd.startsWith("a=")){  accel_pct   = cmd.substring(2).toFloat(); sayKV(F("[CFG] accel="), accel_pct); return; }
+  if (cmd.startsWith("v=")){  wp_speed_kph= cmd.substring(2).toFloat(); sayKV(F("[CFG] speed(kph)="), wp_speed_kph); return; }
+  if (cmd.startsWith("h=")){
+    float h = cmd.substring(2).toFloat();
+    if      (op_mode==5) tko_head_deg = h;
+    else if (op_mode==6) lnd_head_deg = h;
+    else                 wp_head_deg  = h;
+    sayKV(F("[CFG] head(deg)="), h); return;
+  }
+  if (cmd.startsWith("alt=")){ wp_alt_m   = cmd.substring(4).toFloat(); sayKV(F("[CFG] alt(m)="), wp_alt_m); return; }
+  if (cmd.startsWith("lat=")){ wp_lat_deg = cmd.substring(4).toFloat(); if(debug_text){ Serial.print(F("[CFG] lat=")); Serial.println(wp_lat_deg,6);} return; }
+  if (cmd.startsWith("lon=")){ wp_lon_deg = cmd.substring(4).toFloat(); if(debug_text){ Serial.print(F("[CFG] lon=")); Serial.println(wp_lon_deg,6);} return; }
+  if (cmd.startsWith("id=")) { MSG_ID     = (uint8_t)cmd.substring(3).toInt(); sayKVi(F("[CFG] msg_id="),(int)MSG_ID); return; }
+
+  if(debug_text){ Serial.print(F("[ERR] unknown cmd: ")); Serial.println(cmd); }
+}
+
+// ───── Setup/Loop ─────
+uint32_t last_send_ms = 0;
+
+void setup(){
+  Serial.begin(BAUD);
+  while(!Serial){;}
+  Serial.println(F("[GMCS Uplink Sim] 57600 8N1 / 100ms / long frame(63B) / auto-cycle(5s)"));
+  Serial.println(F("Commands: dbg_on|dbg_off, tx_on|tx_off, mc_on|mc_off, m1|m2|m5|m6, s=,b=,a=, v=,h=, alt=, lat=, lon=, id="));
+}
+
+void loop(){
+  // parse commands
+  while(Serial.available()){
+    char ch=(char)Serial.read();
+    if(ch=='\r') continue;
+    if(ch=='\n'){ if(line.length()>0){ handleCommand(line); line=""; } }
+    else { line+=ch; if(line.length()>120) line=""; }
+  }
+
+  uint32_t now = millis();
+
+  // 5s auto cycle: 1 -> 2 -> 5 -> 6 -> 1 ...
+  if(cycle_modes && (now - last_cycle_ms >= CYCLE_PERIOD_MS)){
+    last_cycle_ms = now;
+    if      (op_mode==1) op_mode=2;
+    else if (op_mode==2) op_mode=5;
+    else if (op_mode==5) op_mode=6;
+    else                 op_mode=1;
+    if(debug_text){ Serial.print(F("[CFG] auto mode -> ")); Serial.println(op_mode); }
+  }
+
+  // send every 100ms
+  if(now - last_send_ms >= SEND_PERIOD_MS){
+    last_send_ms = now;
+    uint8_t pkt[63];
+    uint16_t cks = build_packet_long(pkt);
+
+    if(debug_tx){
+      Serial.print(F("[TX] cks=0x")); Serial.println(cks, HEX);
+      Serial.print(F("tail=["));
+      if(pkt[61]<16) Serial.print('0'); Serial.print(pkt[61],HEX);
+      Serial.print(' ');
+      if(pkt[62]<16) Serial.print('0'); Serial.print(pkt[62],HEX);
+      Serial.println(']');
+      // 전체 헥스 보고 싶으면 주석 해제:
+      // for(int i=0;i<63;i++){ if(i) Serial.print(' '); if(pkt[i]<16) Serial.print('0'); Serial.print(pkt[i],HEX);} Serial.println();
+    }
+
+    Serial.write(pkt, sizeof(pkt));
+    Serial.flush();  // 안정화용(필요 없으면 꺼도 됨)
+  }
+}
